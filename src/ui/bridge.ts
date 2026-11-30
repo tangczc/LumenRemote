@@ -67,7 +67,13 @@ export type UiToApp =
   | { type: 'export-logs'; clientLog?: string }
   | { type: 'select-display'; index: number }
   | { type: 'pointer-lock'; locked: boolean }
-  | { type: 'fav-remove'; code: string };
+  | { type: 'fav-remove'; code: string }
+  /**
+   * The user copied text in this UI during a session; forward it to
+   * the peer so it lands in the peer's clipboard (bidirectional
+   * clipboard sync, matching CrossDesk's text-clipboard feature).
+   */
+  | { type: 'clipboard-set'; format: 'text' | 'html'; data: string };
 
 export interface AppSettingsDto {
   quality: QualityPreset;
@@ -130,7 +136,9 @@ export type AppToUi =
       type: 'displays';
       displays: { index: number; name: string; primary: boolean; width: number; height: number; refreshRate: number }[];
       active: number;
-    };
+    }
+  /** The peer copied text; write it into this device's clipboard. */
+  | { type: 'clipboard'; format: 'text' | 'html'; data: string };
 
 export interface SessionStatsDto {
   fps: number;

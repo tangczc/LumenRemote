@@ -733,11 +733,22 @@ export class Session {
     if (r.received === 0 && r.lost === 0) return;
     if (this.probeHoldBps !== null) return; // link probe: pacer pinned, verdict frozen
     const rttUs = Math.max(1, this.clock.rttUs || 30_000);
+    // Acknowledged bitrate: what this report interval's own evidence
+    // says the path delivered. Built from our 500 ms send window (the
+    // byte/packet counters that emitStats resets) scaled by the
+    // received fraction — a 0% received interval means the estimate
+    // degenerates to 0, which the floor estimator treats as "no new
+    // evidence" (floor keeps its last value, target floors against it).
+    const deliveredBps =
+      this.intervalTxBytes > 0
+        ? (this.intervalTxBytes * 8 * r.received) / Math.max(1, STATS_INTERVAL_MS * (r.lost + r.received))
+        : 0;
     this.cc.onSample({
       lossRate: r.lost / Math.max(1, r.lost + r.received),
       delayGradientUs: r.delayGradientUs,
       oneWayUs: r.oneWayUs ?? 0,
       rttUs,
+      deliveredBps,
     });
     const target = this.cc.targetBps;
     if (Math.abs(target - this.pacer.rate) / Math.max(1, this.pacer.rate) > 0.03) {
