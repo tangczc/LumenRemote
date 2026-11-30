@@ -38,6 +38,8 @@ const state = {
   codecFallbackAsked: false,
   /** Frame id of the last video frame handed to the decoder (-1: none). */
   lastVideoFrameId: -1,
+  /** Text most recently forwarded to the peer, to dedup copy-event vs clipboard-change double sends. */
+  lastClipSent: '',
 };
 
 /**
@@ -386,6 +388,28 @@ function pokeToolbar(ev) {
 }
 window.addEventListener('orientationchange', scheduleClientDisplay);
 document.addEventListener('fullscreenchange', scheduleClientDisplay);
+
+// Clipboard sync: while a session is live, a copy in this UI is
+// relayed to the peer so it lands in the peer's clipboard.
+document.addEventListener('copy', (ev) => {
+  if (!state.session) return;
+  const text = ev.clipboardData?.getData('text/plain') ?? '';
+  if (!text || text === state.lastClipSent) return;
+  state.lastClipSent = text;
+  send({ type: 'clipboard-set', format: 'text', data: text });
+});
+
+// Electron host: a copy anywhere on this machine (not just inside
+// this UI) is relayed to the peer via the main process's clipboard
+// monitor. The engine writes into the local clipboard via the same
+// bridge, which dedups its own change events.
+if (window.lumen?.onClipboardChange) {
+  window.lumen.onClipboardChange((text) => {
+    if (!state.session || !text || text === state.lastClipSent) return;
+    state.lastClipSent = text;
+    send({ type: 'clipboard-set', format: 'text', data: text });
+  });
+}
 if (typeof ResizeObserver !== 'undefined') {
   const stage = $('#stage');
   if (stage) new ResizeObserver(scheduleClientDisplay).observe(stage);
@@ -473,6 +497,18 @@ function handleServer(msg) {
       renderStats(msg.stats);
       break;
 
+    case 'clipboard': {
+      // The peer copied something: put it in this device's clipboard.
+      const data = typeof msg.data === 'string' ? msg.data : '';
+      if (!data) break;
+      if (window.lumen?.clipboardWrite) {
+        window.lumen.clipboardWrite(data);
+      } else {
+        navigator.clipboard?.writeText(data).catch(() => {});
+      }
+      toast('对端剪贴板已同步', 'info', 2500);
+      break;
+    }
     case 'session-end':
       exitSession(msg.reason || '会话已结束');
       break;

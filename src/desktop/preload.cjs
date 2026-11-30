@@ -14,6 +14,11 @@ contextBridge.exposeInMainWorld('lumen', {
   restart: () => ipcRenderer.invoke('lumen:restart'),
   openExternal: (url) => ipcRenderer.invoke('lumen:open-external', url),
   setHostPanel: (mode) => ipcRenderer.invoke('lumen:host-panel', mode),
+  // Clipboard sync: write through the main process so its change
+  // monitor can dedup our own writes (renderer navigator.clipboard
+  // would fire the change event back and loop).
+  clipboardWrite: (text) => ipcRenderer.invoke('lumen:clipboard-write', text),
+  onClipboardChange: (cb) => ipcRenderer.on('lumen:clipboard-change', (_e, text) => cb(text)),
   onEngineExit: (cb) => ipcRenderer.on('engine-exit', (_e, payload) => cb(payload)),
 });
 

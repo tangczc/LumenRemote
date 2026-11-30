@@ -45,6 +45,50 @@ describe('congestion controller', () => {
     assert.ok(b.targetBps < a.targetBps);
   });
 
+  // 2026-11-26: acknowledged-bitrate floor. A loss signal must not cut
+  // the target below the rate the path has proven it delivers — that
+  // sawtooth (burst reads as loss -> cut -> keyframe burst -> next
+  // round's evidence) was the whole disease of the 2026-11-25 field
+  // session. The floor tracks real congestion down on its own, so it
+  // is not a permanent ceiling.
+  test('loss cannot cut the target below the acknowledged floor', () => {
+    let now = 0;
+    const cc = new CongestionController({ initialBps: 10_000_000, minBps: 400_000, maxBps: 20_000_000, nowMs: () => now });
+    // Healthy delivery establishes the floor at ~8 Mbps.
+    for (let i = 0; i < 10; i++) {
+      now += 50;
+      cc.onSample({ lossRate: 0, delayGradientUs: 0, rttUs: 68_000, oneWayUs: 34_000, deliveredBps: 8_000_000 });
+    }
+    const floor = cc.ackFloor;
+    assert.ok(floor > 7_000_000, `floor should establish near delivered rate, got ${floor}`);
+    // A lossy signal without matching delivery collapse would normally
+    // drive the target toward minBps; the floor stops it.
+    for (let i = 0; i < 20; i++) {
+      now += 50;
+      cc.onSample({ lossRate: 0.9, delayGradientUs: 0, rttUs: 68_000, deliveredBps: 8_000_000 });
+    }
+    assert.ok(cc.targetBps >= floor, `target ${cc.targetBps} must not fall below floor ${floor}`);
+    assert.ok(cc.targetBps > 4_000_000, `target should stay near the delivered rate, got ${cc.targetBps}`);
+  });
+
+  test('floor tracks real congestion down, not a permanent ceiling', () => {
+    let now = 0;
+    const cc = new CongestionController({ initialBps: 10_000_000, minBps: 400_000, maxBps: 20_000_000, nowMs: () => now });
+    for (let i = 0; i < 10; i++) {
+      now += 50;
+      cc.onSample({ lossRate: 0, delayGradientUs: 0, rttUs: 68_000, oneWayUs: 34_000, deliveredBps: 8_000_000 });
+    }
+    // Sustained real loss drags delivered rate with it; the floor and
+    // the target fall together. (The 2 s verdict-decrease pacing of
+    // PR #14 means this is a gradual glide, not one instant drop.)
+    for (let i = 0; i < 130; i++) {
+      now += 50;
+      cc.onSample({ lossRate: 0.9, delayGradientUs: 0, rttUs: 68_000, deliveredBps: 400_000 });
+    }
+    assert.ok(cc.ackFloor < 1_000_000, `floor should track real congestion down, got ${cc.ackFloor}`);
+    assert.ok(cc.targetBps < 10_000_000, `target should fall with real congestion, got ${cc.targetBps}`);
+  });
+
   test('never leaves the configured bounds', () => {
     let now = 0;
     const cc = new CongestionController({ initialBps: 1_000_000, minBps: 400_000, maxBps: 2_000_000, nowMs: () => now });

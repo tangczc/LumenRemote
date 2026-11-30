@@ -2,7 +2,7 @@ import { parseArgs } from 'node:util';
 import { platform, hostname, arch } from 'node:os';
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { SignalingClient, discoverUdpEndpoint } from '../signaling/client.ts';
 import { SignalingServer, normalizeCode } from '../signaling/server.ts';
@@ -16,10 +16,11 @@ import { randomBytes, createHmac } from 'node:crypto';
 import { deriveAccessCode, generateAccessCode } from './access-code.ts';
 import { Codec, FrameFlags } from '../protocol/constants.ts';
 import type { InputEvent } from '../protocol/messages.ts';
-import { splitAnnexB, type VideoCodecKind } from '../media/nal.ts';
+import { splitAnnexB, type AccessUnit, type VideoCodecKind } from '../media/nal.ts';
 import { annexBToAvcc, streamConfigChanged } from '../media/avc.ts';
 import { extractHevcParameterSets, hevcStreamConfigChanged } from '../media/hevc.ts';
 import { ScreenEncoder, hevcHardwareEncoder, resolveEncoder, type EncoderName } from '../media/encoder.ts';
+import { NativeEncoder } from '../media/native-encoder.ts';
 import { fitGeometryForBitrate, negotiateSize, scaleBitrate, type SizeRequest } from '../media/target.ts';
 import { InputInjector } from '../host/injector.ts';
 import { SecureDesktopMonitor } from '../host/secure-desktop.ts';
@@ -68,12 +69,32 @@ import type { DisplayDescriptor } from '../protocol/messages.ts';
 const VERSION = '0.2.0';
 
 /**
- * Budget for sessions that had to fall back to the relay: media crosses two WAN
- * legs plus a shared server, so the LAN-sized presets (7.6-56 Mbps) turn into a
- * slideshow. The congestion controller still adapts below this ceiling.
+ * Relayed sessions used to be pinned to a 4 Mbps / 30 fps hard budget
+ * on the theory that two WAN legs plus a shared server cannot carry
+ * the LAN-sized presets. That made the relay a guaranteed-blurry
+ * path even when the server had bandwidth to spare. The relay is
+ * now just another route: the same congestion controller probes it
+ * like a direct path and finds whatever rate it can actually carry
+ * (the quality preset remains the only ceiling, as on P2P).
  */
-const RELAY_NET_KBPS = 4_000;
-const RELAY_FPS = 30;
+/**
+ * Native NVENC encoder process (see src/native/encoder/nvenc_encoder.cpp).
+ * When the executable ships next to ffmpeg, the host uses it instead of
+ * spawning ffmpeg: bitrate and geometry changes are hot-applied over the
+ * stdin control protocol, so a congestion verdict no longer costs a
+ * pipeline stall plus a keyframe burst.
+ */
+function resolveNativeEncoderExe(): string | null {
+  const dir = ffmpegBinary();
+  if (!dir) return null;
+  const exe = join(dir, 'nvenc_encoder.exe');
+  try {
+    return existsSync(exe) ? exe : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Sessions start at this rate and let the congestion controller probe up to
  * the preset. Starting at the full preset (10 Mbps for balanced) instantly
@@ -288,7 +309,7 @@ interface ActiveSession {
   route: string;
   startedAt: number;
   sessionId: string;
-  encoder?: ScreenEncoder;
+  encoder?: ScreenEncoder | NativeEncoder;
   /** Frame size actually put on the wire, which may be smaller than the capture. */
   videoSize?: { width: number; height: number };
   /** Peer candidates from session setup, kept so a dead path can be re-probed mid-session. */
@@ -389,7 +410,7 @@ let resizeTimer: ReturnType<typeof setTimeout> | null = null;
  * True while the session runs over the relay: the encoder is capped because the
  * media has to cross two WAN legs plus a shared server.
  */
-let relayBudget = false;
+let onRelay = false;
 /**
  * Bake the host cursor into the video. Only while the controller is in
  * pointer-lock mode, where its own cursor is hidden by the browser.
@@ -888,7 +909,7 @@ function startEncoder(target: ActiveSession): void {
   const negotiated = negotiateSize(capture, peerDisplay);
   let { width, height } = negotiated;
   let scaled = negotiated.scaled;
-  let fps = relayBudget ? Math.min(effectiveFps(), RELAY_FPS) : effectiveFps();
+  let fps = effectiveFps();
   // Asking a 60 Hz panel for 144 fps only encodes duplicates. Cap at
   // the captured display's real refresh rate (UU's 144 option is only
   // meaningful on high-refresh panels, and says so by its hardware).
@@ -897,7 +918,7 @@ function startEncoder(target: ActiveSession): void {
     log('info', `请求帧率 ${fps} 超过面板刷新率 ${panelHz} Hz，按 ${panelHz} 执行`);
     fps = panelHz;
   }
-  const presetKbps = relayBudget ? Math.min(effectiveBitrateKbps(), RELAY_NET_KBPS) : effectiveBitrateKbps();
+  const presetKbps = effectiveBitrateKbps();
   let bitrateKbps = scaled ? scaleBitrate(presetKbps, capture, { width, height }) : presetKbps;
   // The congestion controller's verdict, learned from the wire: never let the
   // encoder produce faster than the path has proven it can carry. Without
@@ -919,7 +940,7 @@ function startEncoder(target: ActiveSession): void {
   // is where most of the input lag on a starved 4K stream comes from.
   // Healthy paths never see this: it only engages once a measured
   // verdict (or the relay cap) is in force.
-  if (!probing() && (verdictApplied || relayBudget)) {
+  if (!probing() && verdictApplied) {
     // Fit geometry to the verdict's slow average, not its latest
     // value: the encoder's bitrate may chase the fast verdict, but
     // the picture size (and with it the peer's decoder) only moves
@@ -972,7 +993,7 @@ function startEncoder(target: ActiveSession): void {
     width,
     height,
     fps,
-    context: `${negotiated.width}x${negotiated.height}@${relayBudget ? Math.min(preset.fps, RELAY_FPS) : preset.fps}`,
+    context: `${negotiated.width}x${negotiated.height}@${preset.fps}`,
   };
   const { family, explicit: explicitEncoder } = desiredEncoderFamily();
   if (family === 'h264' && explicitEncoder === 'auto' && peerCodecLock !== 'h264' && peerVideoCodecs.includes('hevc')) {
@@ -980,77 +1001,98 @@ function startEncoder(target: ActiveSession): void {
   }
   encoderFamily = family;
 
-  let self: ScreenEncoder | null = null;
-  const encoder: ScreenEncoder = new ScreenEncoder({
-    source:
-      values.source === 'test' || probing()
-        ? { kind: 'test', size: `${capture.width}x${capture.height}` }
-        : {
-            kind: 'screen',
-            mode: 'auto',
-            outputIndex: sel?.index,
-            rect: sel ? { x: sel.x, y: sel.y, width: sel.width, height: sel.height } : undefined,
-            drawMouse: bakeCursor,
-          },
-    fps,
-    bitrateKbps,
-    targetSize: scaled ? { width, height } : undefined,
-    encoder: explicitEncoder,
-    codec: family,
-    ffmpegPath: ffmpegBinary(),
-    onAccessUnit: (au) => {
-      if (!active || active.role !== 'host') return;
-      // A stopped encoder can still flush its last access units; those belong to
-      // a reference chain the replacement already superseded.
-      if (active.encoder && active.encoder !== self) return;
-      try {
-        const sent = active.session.sendFrame(
-          family === 'hevc' ? Codec.HEVC : Codec.H264,
-          au.isKey ? FrameFlags.Key : 0,
-          au.payload,
-        );
-        // A shed frame breaks the reference chain, so the decoder would show
-        // corruption until the next IDR. Ask for one instead of waiting — but
-        // at most every 5 s: restarting the whole capture pipeline is itself
-        // hundreds of milliseconds of stall, and doing it every second made
-        // congestion self-sustaining.
-        if (sent < 0 && Date.now() - lastKeyframeRestart > 5000) {
-          lastKeyframeRestart = Date.now();
-          active.encoder?.stop();
-          startEncoder(active);
-        }
-      } catch (err) {
-        log('warn', `帧发送失败: ${(err as Error).message}`);
-      }
-    },
-    onLog: (line) => log('warn', line.slice(0, 300)),
-    onExit: (code) => {
-      if (code === 0 || code === null) return;
-      log('error', `编码器退出 (${code})`);
-      // Keep the session alive: a dead encoder looks like a frozen desktop, and
-      // the user has no way to revive it from the controller.
-      const current = active;
-      if (!current || current.role !== 'host') return;
-      if (secureDesktop.active) {
-        // Expected: Windows took the screen away (UAC / lock). Do not burn
-        // the crash budget on it — the desktop monitor restarts capture
-        // when the normal desktop comes back.
-        log('info', '编码器随安全桌面暂停，桌面恢复后自动重启');
-        return;
-      }
-      if (autoRestarts >= 3) {
-        log('error', '编码器多次异常退出，暂停快速重启（看门狗将每 5 秒重试；或检查显卡驱动/是否有其他远控软件占用桌面复制）');
-        return;
-      }
-      autoRestarts++;
-      setTimeout(() => {
-        if (!active || active.role !== 'host') return;
-        if (active.encoder && active.encoder !== self) return;
-        log('warn', '编码器已停止，正在自动重启');
+  let self: ScreenEncoder | NativeEncoder | null = null;
+  const onAccessUnit = (au: AccessUnit) => {
+    if (!active || active.role !== 'host') return;
+    // A stopped encoder can still flush its last access units; those belong to
+    // a reference chain the replacement already superseded.
+    if (active.encoder && active.encoder !== self) return;
+    try {
+      const sent = active.session.sendFrame(
+        family === 'hevc' ? Codec.HEVC : Codec.H264,
+        au.isKey ? FrameFlags.Key : 0,
+        au.payload,
+      );
+      // A shed frame breaks the reference chain, so the decoder would show
+      // corruption until the next IDR. Ask for one instead of waiting — but
+      // at most every 5 s: restarting the whole capture pipeline is itself
+      // hundreds of milliseconds of stall, and doing it every second made
+      // congestion self-sustaining.
+      if (sent < 0 && Date.now() - lastKeyframeRestart > 5000) {
+        lastKeyframeRestart = Date.now();
+        active.encoder?.stop();
         startEncoder(active);
-      }, 800);
-    },
-  });
+      }
+    } catch (err) {
+      log('warn', `帧发送失败: ${(err as Error).message}`);
+    }
+  };
+  const onExit = (code: number | null) => {
+    if (code === 0 || code === null) return;
+    log('error', `编码器退出 (${code})`);
+    // Keep the session alive: a dead encoder looks like a frozen desktop, and
+    // the user has no way to revive it from the controller.
+    const current = active;
+    if (!current || current.role !== 'host') return;
+    if (secureDesktop.active) {
+      // Expected: Windows took the screen away (UAC / lock). Do not burn
+      // the crash budget on it — the desktop monitor restarts capture
+      // when the normal desktop comes back.
+      log('info', '编码器随安全桌面暂停，桌面恢复后自动重启');
+      return;
+    }
+    if (autoRestarts >= 3) {
+      log('error', '编码器多次异常退出，暂停快速重启（看门狗将每 5 秒重试；或检查显卡驱动/是否有其他远控软件占用桌面复制）');
+      return;
+    }
+    autoRestarts++;
+    setTimeout(() => {
+      if (!active || active.role !== 'host') return;
+      if (active.encoder && active.encoder !== self) return;
+      log('warn', '编码器已停止，正在自动重启');
+      startEncoder(active);
+    }, 800);
+  };
+
+  // Prefer the native NVENC encoder process when its executable ships
+  // beside ffmpeg: it hot-applies bitrate/geometry over its control
+  // protocol instead of restarting, which removes the keyframe-burst
+  // feedback that made congestion verdicts self-sustaining. Falls back
+  // to the ffmpeg subprocess when the executable is absent.
+  const nativeExe = resolveNativeEncoderExe();
+  const encoder: ScreenEncoder | NativeEncoder = nativeExe
+    ? new NativeEncoder({
+        exePath: nativeExe,
+        codec: family,
+        width,
+        height,
+        fps,
+        bitrateKbps,
+        onAccessUnit,
+        onLog: (line) => log('warn', line.slice(0, 300)),
+        onExit,
+      })
+    : new ScreenEncoder({
+        source:
+          values.source === 'test' || probing()
+            ? { kind: 'test', size: `${capture.width}x${capture.height}` }
+            : {
+                kind: 'screen',
+                mode: 'auto',
+                outputIndex: sel?.index,
+                rect: sel ? { x: sel.x, y: sel.y, width: sel.width, height: sel.height } : undefined,
+                drawMouse: bakeCursor,
+              },
+        fps,
+        bitrateKbps,
+        targetSize: scaled ? { width, height } : undefined,
+        encoder: explicitEncoder,
+        codec: family,
+        ffmpegPath: ffmpegBinary(),
+        onAccessUnit,
+        onLog: (line) => log('warn', line.slice(0, 300)),
+        onExit,
+      });
   self = encoder;
   encoder.start();
   target.encoder = encoder;
@@ -1330,7 +1372,7 @@ function endSession(reason: string): void {
   sessionFps = 0;
   sessionBitrateKbps = 0;
   verdictEmaKbps = 0;
-  relayBudget = false;
+  onRelay = false;
   if (current) {
     current.cancelUpgrade?.();
     current.encoder?.stop();
@@ -1366,8 +1408,8 @@ function wireRelayUpgrade(path: PathResult): void {
     log('info', `数据通道升级为 P2P 直连 ${endpoint.address}:${endpoint.port}`);
     if (active) active.route = 'p2p';
     sendUi({ type: 'session-route', route: 'p2p' });
-    if (relayBudget) {
-      relayBudget = false;
+    if (onRelay) {
+      onRelay = false;
       log('info', `恢复 P2P 画质：码率上限 ${preset.netKbps} kbps · ${preset.fps} fps`);
       active?.session.setMaxBudget(preset.netKbps * 1000);
       if (active?.role === 'host') startEncoder(active);
@@ -1411,17 +1453,11 @@ async function reprobePath(): Promise<void> {
     current.route = path.route;
     sendUi({ type: 'session-route', route: path.route });
     log('info', `数据通道重新探测完成：${path.route === 'p2p' ? 'P2P 直连' : '中继转发'} ${path.endpoint.address}:${path.endpoint.port}`);
-    const wasRelay = relayBudget;
-    relayBudget = path.route === 'relay';
-    if (current.role === 'host' && relayBudget !== wasRelay) {
-      if (relayBudget) {
-        const cap = Math.min(preset.netKbps, RELAY_NET_KBPS);
-        current.session.setMaxBudget(cap * 1000);
-        log('info', `已切换到中继：码率上限 ${cap} kbps · 帧率上限 ${RELAY_FPS} fps（打通 P2P 后自动恢复）`);
-      } else {
-        current.session.setMaxBudget(preset.netKbps * 1000);
-        log('info', `已恢复 P2P：码率上限 ${preset.netKbps} kbps`);
-      }
+    const wasRelay = onRelay;
+    onRelay = path.route === 'relay';
+    if (current.role === 'host' && onRelay !== wasRelay) {
+      current.session.setMaxBudget(effectiveCeilingBps());
+      log('info', onRelay ? '已切换到中继：码率按网络状况自适应（与直连同一套拥塞控制）' : `已恢复 P2P：码率上限 ${preset.netKbps} kbps`);
       startEncoder(current);
     }
     wireRelayUpgrade(path);
@@ -1595,7 +1631,7 @@ async function startSession(
     // storing it raw restarted the encoder at the *same* capped rate
     // over and over — 16 no-op restarts in one 8-minute session, each
     // costing a stall plus a keyframe burst into a thin uplink.
-    const capKbps = relayBudget ? Math.min(effectiveBitrateKbps(), RELAY_NET_KBPS) : effectiveBitrateKbps();
+    const capKbps = effectiveBitrateKbps();
     const capped = Math.min(kbps, capKbps);
     const current = adaptedBitrateKbps > 0 ? Math.min(adaptedBitrateKbps, capKbps) : capKbps;
     // Wide hysteresis: restarting the encoder costs a pipeline stall
@@ -1650,8 +1686,19 @@ async function startSession(
     log('info', `按网络状况调整编码码率至 ${adaptedBitrateKbps > 0 ? adaptedBitrateKbps : capKbps} kbps`);
     if (active.encoder && now - lastVerdictRestartAt >= 20_000) {
       lastVerdictRestartAt = now;
-      active.encoder.stop();
-      startEncoder(active);
+      // Native encoder: hot-apply the new rate/geometry over the control
+      // protocol — no stop/restart, so no pipeline stall and no
+      // keyframe burst feeding the next verdict. ffmpeg subprocess:
+      // keep the existing restart path.
+      if (active.encoder instanceof NativeEncoder && active.encoder.running) {
+        const fit = fitGeometryForBitrate({ width: active.videoSize?.width ?? 0, height: active.videoSize?.height ?? 0 }, verdictEmaKbps, effectiveFps());
+        active.encoder.setBitrate(adaptedBitrateKbps > 0 ? adaptedBitrateKbps : capKbps);
+        if (fit.width > 0 && fit.height > 0) active.encoder.setGeometry(fit.width, fit.height);
+        log('info', '原生编码器：码率/几何已热更新（未重启）');
+      } else {
+        active.encoder.stop();
+        startEncoder(active);
+      }
     }
   };
 
@@ -1690,6 +1737,14 @@ async function startSession(
       }
       if (ctl.t === 'select-display' && role === 'host') {
         void switchDisplay(Math.round(ctl.index));
+        return;
+      }
+      // Bidirectional clipboard sync: whatever the peer copied lands
+      // in this device's clipboard. The UI writes it via
+      // navigator.clipboard (renderer context); the engine only relays.
+      if (ctl.t === 'clipboard') {
+        sendUi({ type: 'clipboard', format: ctl.format, data: ctl.data });
+        log('info', '对端剪贴板已同步');
         return;
       }
       if (ctl.t === 'pointer-lock' && role === 'host' && active) {
@@ -1890,10 +1945,9 @@ async function startSession(
     relay,
   });
   log('info', `数据通道 ${path.route === 'p2p' ? 'P2P 直连' : '中继转发'} ${path.endpoint.address}:${path.endpoint.port}`);
-  // Relaying costs two WAN legs and a shared server, so the preset's LAN-sized
-  // budget does not fit: pin the session to a relay-friendly ceiling and let the
-  // congestion controller work below it. Restored if punching succeeds later.
-  relayBudget = path.route === 'relay';
+  // The relay gets no special budget: the congestion controller
+  // probes it like any other path (see the note at onRelay's uses).
+  onRelay = path.route === 'relay';
 
   active = {
     session,
@@ -1911,10 +1965,9 @@ async function startSession(
   lastPeerAt = Date.now();
 
   if (role === 'host') {
-    if (relayBudget) {
-      const cap = Math.min(preset.netKbps, RELAY_NET_KBPS);
-      session.setMaxBudget(cap * 1000);
-      log('info', `中继模式：码率上限 ${cap} kbps · 帧率上限 ${RELAY_FPS} fps（打通 P2P 后自动恢复）`);
+    if (onRelay) {
+      session.setMaxBudget(effectiveCeilingBps());
+      log('info', '中继模式：码率按网络状况自适应（与直连同一套拥塞控制）');
     }
     startEncoder(active);
     injector.start();
@@ -2008,13 +2061,13 @@ function isInputEvent(value: unknown): value is InputEvent {
 
 /** Ceiling for a quality preset, honouring the relay budget when on it. */
 function qualityCeilingBps(p: (typeof QUALITY_PRESETS)[QualityPreset]): number {
-  return (relayBudget ? Math.min(p.netKbps, RELAY_NET_KBPS) : p.netKbps) * 1000;
+  return p.netKbps * 1000;
 }
 
 /** Ceiling for the running session: a custom bitrate tier (UU's 原画 30M etc.) budgets its own network overhead instead of the preset's. */
 function effectiveCeilingBps(): number {
   const netKbps = sessionBitrateKbps > 0 ? Math.round(sessionBitrateKbps * NET_OVERHEAD) : preset.netKbps;
-  return (relayBudget ? Math.min(netKbps, RELAY_NET_KBPS) : netKbps) * 1000;
+  return netKbps * 1000;
 }
 
 function applyQuality(next: QualityPreset, fps = 0, bitrateKbps = 0): void {
@@ -2109,6 +2162,10 @@ function handleUi(msg: UiToApp): void {
       if (active?.role === 'controller') {
         active.session.sendControl({ t: 'pointer-lock', locked: msg.locked });
       }
+      break;
+    case 'clipboard-set':
+      // A copy in this UI during a session: relay it to the peer.
+      if (active) active.session.sendControl({ t: 'clipboard', format: msg.format, data: msg.data });
       break;
     case 'client-display':
       if (Array.isArray(msg.codecs) && msg.codecs.length > 0) {

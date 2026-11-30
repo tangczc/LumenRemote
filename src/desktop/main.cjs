@@ -8,7 +8,27 @@
  * runtime. This process owns the window and lifecycle only.
  */
 
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell, nativeTheme, screen } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell, nativeTheme, screen, clipboard } = require('electron');
+
+/**
+ * Clipboard sync for the host side: the engine relays the peer's
+ * clipboard here, and our own clipboard changes are relayed back.
+ * `lastClipboardWritten` dedups the write we just performed (writing
+ * to the clipboard fires the change event) so the two directions do
+ * not feed each other in a loop.
+ */
+let lastClipboardWritten = null;
+ipcMain.handle('lumen:clipboard-write', (_e, text) => {
+  const s = String(text ?? '');
+  clipboard.writeText(s);
+  lastClipboardWritten = s;
+  return { ok: true };
+});
+clipboard.on('change', () => {
+  const text = clipboard.readText();
+  if (!text || text === lastClipboardWritten) return;
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('lumen:clipboard-change', text);
+});
 const { spawn } = require('node:child_process');
 const { existsSync, mkdirSync, copyFileSync } = require('node:fs');
 const { join } = require('node:path');

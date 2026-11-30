@@ -8,6 +8,12 @@ export interface CcOptions {
 export interface CongestionSample {
   /** Loss ratio in the reporting interval, 0..1 */
   lossRate: number;
+  /**
+   * Rate actually delivered to the receiver during this interval, in bps;
+   * 0 = unknown. Evidence that the path really carries this much right
+   * now, independent of any loss/gradient signal.
+   */
+  deliveredBps?: number;
   /** Inter-arrival delay gradient in µs; positive means a queue is building */
   delayGradientUs: number;
   /** Smoothed RTT in µs */
@@ -44,6 +50,16 @@ export class CongestionController {
   private growStreak = 0;
   /** True while a loss episode that already bought its decrease is ongoing. */
   private lossEpisodeOpen = false;
+  /**
+   * Acknowledged-bitrate floor: the EWMA of the rate the receiver has
+   * actually acknowledged. Every decrease floors against it, so a loss or
+   * gradient signal cannot cut the target below what the path has
+   * proven it can carry (this killed the 2026-11-25 sawtooth, where a
+   * single keyframe burst read as loss and the target fell to a tenth
+   * of the rate the link happily delivered). The floor tracks real
+   * congestion down on its own, because delivered rate falls with it.
+   */
+  private ackFloorBps = 0;
 
   /** Smoothed RTT in µs. */
   srttUs = 0;
@@ -71,6 +87,11 @@ export class CongestionController {
     return this.trendUs;
   }
 
+  /** Acknowledged-bitrate floor in bps; 0 until first delivery evidence. */
+  get ackFloor(): number {
+    return Math.round(this.ackFloorBps);
+  }
+
   onSample(s: CongestionSample): void {
     const now = this.now();
     const sinceReport = now - this.lastReportMs;
@@ -82,6 +103,17 @@ export class CongestionController {
     // decisive while ignoring one-packet noise.
     this.lossRate = this.hasReport ? this.lossRate * 0.6 + s.lossRate * 0.4 : s.lossRate;
     this.srttUs = this.srttUs === 0 ? s.rttUs : this.srttUs * 0.9 + s.rttUs * 0.1;
+
+    // Acknowledged-bitrate floor. Fast toward falling delivered rates
+    // (congestion is real then), slow toward rising ones (a recovery
+    // should not re-pegged the floor instantly, but it must climb).
+    const delivered = s.deliveredBps ?? 0;
+    if (delivered > 0) {
+      this.ackFloorBps =
+        this.ackFloorBps === 0
+          ? delivered
+          : this.ackFloorBps * (delivered >= this.ackFloorBps ? 0.8 : 0.3) + delivered * (delivered >= this.ackFloorBps ? 0.2 : 0.7);
+    }
 
     // Only accumulate gradient when reports actually arrive in sequence.
     if (!this.hasReport || (sinceReport > 0 && sinceReport < 500)) {
@@ -148,7 +180,7 @@ export class CongestionController {
         this.overuseStreak >= 3;
       if (sustained && now - this.lastDecreaseMs > 200) {
         const factor = lossy ? 0.75 : 0.9;
-        this.target = Math.max(this.minBps, this.target * factor);
+        this.target = Math.max(this.minBps, this.ackFloorBps, this.target * factor);
         this.lastDecreaseMs = now;
         this.consecutiveClean = 0;
         this.state = 'decrease';
@@ -163,7 +195,7 @@ export class CongestionController {
     // after ~300 ms of it instead of increasing into it forever.
     this.growStreak = queueGrowing ? this.growStreak + 1 : 0;
     if (this.growStreak >= 15 && now - this.lastDecreaseMs > 200) {
-      this.target = Math.max(this.minBps, this.target * 0.9);
+      this.target = Math.max(this.minBps, this.ackFloorBps, this.target * 0.9);
       this.lastDecreaseMs = now;
       this.growStreak = 0;
       this.consecutiveClean = 0;
