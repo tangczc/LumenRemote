@@ -3,7 +3,7 @@ import { platform, hostname, arch } from 'node:os';
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { SignalingClient, discoverUdpEndpoint } from '../signaling/client.ts';
 import { SignalingServer, normalizeCode } from '../signaling/server.ts';
 import { hasGlobalIpv6, lanAddresses, localCandidates, toCanonical } from '../net/address.ts';
@@ -85,9 +85,10 @@ const VERSION = '0.2.0';
  * pipeline stall plus a keyframe burst.
  */
 function resolveNativeEncoderExe(): string | null {
-  const dir = ffmpegBinary();
-  if (!dir) return null;
-  const exe = join(dir, 'nvenc_encoder.exe');
+  // ffmpegBinary() returns the path *to the executable*, so look in its
+  // directory — `join(binaryPath, ...)` never resolves and silently disabled
+  // the native encoder on every machine.
+  const exe = join(dirname(ffmpegBinary()), 'nvenc_encoder.exe');
   try {
     return existsSync(exe) ? exe : null;
   } catch {
@@ -1002,6 +1003,12 @@ function startEncoder(target: ActiveSession): void {
   encoderFamily = family;
 
   let self: ScreenEncoder | NativeEncoder | null = null;
+/**
+ * Set when the native NVENC process fails: retrying it forever would leave the
+ * controller with a frozen desktop, so the rest of this process uses ffmpeg.
+ * (Typical causes: no NVIDIA GPU, driver too old, NVENC session limit reached.)
+ */
+let nativeEncoderDisabled = false;
   const onAccessUnit = (au: AccessUnit) => {
     if (!active || active.role !== 'host') return;
     // A stopped encoder can still flush its last access units; those belong to
@@ -1020,8 +1027,17 @@ function startEncoder(target: ActiveSession): void {
       // congestion self-sustaining.
       if (sent < 0 && Date.now() - lastKeyframeRestart > 5000) {
         lastKeyframeRestart = Date.now();
-        active.encoder?.stop();
-        startEncoder(active);
+        if (active.encoder instanceof NativeEncoder && active.encoder.running) {
+          // The native encoder takes a keyframe request over its control
+          // protocol: asking it beats tearing the process down (a restart
+          // re-opens Desktop Duplication and emits a fresh IDR burst, which
+          // is back-to-back restarts every 5 s — exactly the sawtooth this
+          // encoder exists to remove).
+          active.encoder.requestKeyframe();
+        } else {
+          active.encoder?.stop();
+          startEncoder(active);
+        }
       }
     } catch (err) {
       log('warn', `帧发送失败: ${(err as Error).message}`);
@@ -1029,6 +1045,10 @@ function startEncoder(target: ActiveSession): void {
   };
   const onExit = (code: number | null) => {
     if (code === 0 || code === null) return;
+    if (self instanceof NativeEncoder && !nativeEncoderDisabled) {
+      nativeEncoderDisabled = true;
+      log('warn', `原生编码器不可用（退出码 ${code}），本进程改用 ffmpeg 编码`);
+    }
     log('error', `编码器退出 (${code})`);
     // Keep the session alive: a dead encoder looks like a frozen desktop, and
     // the user has no way to revive it from the controller.
@@ -1059,7 +1079,7 @@ function startEncoder(target: ActiveSession): void {
   // protocol instead of restarting, which removes the keyframe-burst
   // feedback that made congestion verdicts self-sustaining. Falls back
   // to the ffmpeg subprocess when the executable is absent.
-  const nativeExe = resolveNativeEncoderExe();
+  const nativeExe = nativeEncoderDisabled ? null : resolveNativeEncoderExe();
   const encoder: ScreenEncoder | NativeEncoder = nativeExe
     ? new NativeEncoder({
         exePath: nativeExe,

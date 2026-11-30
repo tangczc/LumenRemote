@@ -52,3 +52,8 @@ android/*.png
 
 # 临时文件
 *.tmp
+# ---- 本机原生编译工具链与编译中间产物 ----
+# .tools 由 scripts/build-native.ps1 使用：便携 MinGW 与 nvEncodeAPI.h
+.tools/
+build-native/
+scratch/

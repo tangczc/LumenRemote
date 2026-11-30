@@ -45,6 +45,7 @@
 | UDP 中继兜底 + 自动升级回 P2P | ✅ 中继地址与转发已端到端验证 |
 | 4K60 采集与编码（ddagrab + NVENC） | ✅ 见「验证」 |
 | H.265（hevc_nvenc / qsv / amf 硬编硬解，H.264 自动回退） | ✅ 真机同链路与 UU 对比 |
+| 原生 NVENC 编码进程（码率/几何热更新不重启，失败自动回退 ffmpeg） | ✅ 单机验证 + 双引擎会话实测 |
 | 画质/帧率分档（自动·原画 30M·超清 14M·高清 8M·真4K；30/60/90/144） | ✅ 工具栏实时切换，被控按面板刷新率封顶 |
 | 码率不足以撑分辨率时自动降几何（先保清晰度，不喂马赛克） | ✅ 单测 + 真机日志 |
 | 拥塞控制（确认码率地板、单次丢包只砍一次、回升需持续成立） | ✅ 实测无自激振荡 |
@@ -84,10 +85,24 @@
 **关于仓库**：`docs/`（设计文档、路线图、部署细节）和 `build/`（引擎打包产物）不随仓库提交；
 打安装包前需要自备 `ffmpeg.exe` 放到 `vendor/ffmpeg/`（见「打包安装程序」）。
 
-`src/native/encoder/` 里的原生 NVENC 编码进程（`nvenc_encoder.exe`，码率/几何热更新不重启
-编码器）**不在默认打包链里**：它需要 MSVC + CMake + `nvenc.h`（CUDA 工具包或 NVEnc SDK），
-用 `cmake -B build-native -S src/native/encoder` 编好后放到 `vendor/ffmpeg/` 才会随包发布。
-没放的话引擎照常工作，只是每次码率/尺寸变化走 ffmpeg 重启（关键帧突发更明显）。
+`src/native/encoder/` 是原生 NVENC 编码进程（`nvenc_encoder.exe`）：DXGI 桌面复制 → 可选
+D3D11 VideoProcessor 缩放 → NVENC（H.264/HEVC，CBR、无 B 帧、每个 IDR 带 SPS/PPS），
+码率与几何通过 stdin 的 JSON 控制协议热更新，**不再为每次拥塞裁决重启编码器**（重启的
+关键帧突发会被下一轮接收报告读成"丢包"，正是糊-卡锯齿的根因）。
+
+```powershell
+.\scripts\build-native.ps1      # 编出 vendor\ffmpeg\nvenc_encoder.exe
+npm run build:engine            # 随 ffmpeg 一起进 build\，安装包带 engine\ffmpeg\nvenc_encoder.exe
+```
+
+编译只需要一个 C++17 编译器：脚本优先用 `.tools\mingw64\bin\g++.exe`（便携 MinGW，无需
+管理员，`.tools/` 不进仓库），其次用开发者命令行里的 `cl`；NVENC 头文件 `nvEncodeAPI.h`
+先找 `.tools\nvenc\`，没有就从 FFmpeg 的 nv-codec-headers 下载。运行时不需要 SDK——
+`nvEncodeAPI64.dll` 由 NVIDIA 驱动提供。
+
+引擎在 `ffmpeg.exe` 同目录发现它就优先使用；**没有它、或它启动失败（无 N 卡 / 驱动过旧 /
+NVENC 会话数用满）时自动回退 ffmpeg 子进程**，画面不会中断。行为差异：原生编码器只在
+桌面变化时出帧（静态画面每秒一帧刷新），不再像 `ddagrab framerate=N` 那样重编码重复帧。
 
 ---
 
