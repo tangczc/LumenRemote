@@ -13,21 +13,66 @@ const { app, BrowserWindow, Menu, ipcMain, dialog, shell, nativeTheme, screen, c
 /**
  * Clipboard sync for the host side: the engine relays the peer's
  * clipboard here, and our own clipboard changes are relayed back.
- * `lastClipboardWritten` dedups the write we just performed (writing
- * to the clipboard fires the change event) so the two directions do
- * not feed each other in a loop.
+ *
+ * Two traps in the Electron 45 API, both of which killed the shell or the
+ * feature before this was written:
+ *  - `clipboard` is a plain object with no `on('change')` event, so the
+ *    original `clipboard.on('change')` threw at module load and Electron
+ *    showed "A JavaScript error occurred in the main process" instead of
+ *    the window;
+ *  - `readText()` / `writeText()` are Promise-based (W3C-modelled), so a
+ *    synchronous read hands back a Promise and every comparison against a
+ *    string is false. Hence the async poll below.
+ * A 600 ms read of a short string is free next to a 60 fps stream.
  */
+const CLIPBOARD_POLL_MS = 600;
 let lastClipboardWritten = null;
-ipcMain.handle('lumen:clipboard-write', (_e, text) => {
+
+/** Last value we already forwarded (or wrote ourselves), so we never echo. */
+let lastClipboardSeen = '';
+
+async function readClipboardText() {
+  try {
+    const value = await clipboard.readText();
+    return typeof value === 'string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+function startClipboardMonitor() {
+  if (typeof clipboard.readText !== 'function') return;
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const text = await readClipboardText();
+      if (!text || text === lastClipboardSeen || text === lastClipboardWritten) {
+        lastClipboardSeen = text;
+        return;
+      }
+      lastClipboardSeen = text;
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('lumen:clipboard-change', text);
+    } finally {
+      busy = false;
+    }
+  }, CLIPBOARD_POLL_MS).unref?.();
+}
+
+ipcMain.handle('lumen:clipboard-write', async (_e, text) => {
   const s = String(text ?? '');
-  clipboard.writeText(s);
   lastClipboardWritten = s;
+  lastClipboardSeen = s;
+  try {
+    await clipboard.writeText(s);
+  } catch {
+    return { ok: false };
+  }
+  // Read back: Windows may normalise line endings, and a differing value
+  // would otherwise look like a fresh user copy and bounce back.
+  lastClipboardSeen = (await readClipboardText()) || s;
   return { ok: true };
-});
-clipboard.on('change', () => {
-  const text = clipboard.readText();
-  if (!text || text === lastClipboardWritten) return;
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('lumen:clipboard-change', text);
 });
 const { spawn } = require('node:child_process');
 const { existsSync, mkdirSync, copyFileSync } = require('node:fs');
@@ -252,7 +297,10 @@ if (!gotLock) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(startEngine);
+  app.whenReady().then(() => {
+    startClipboardMonitor();
+    return startEngine();
+  });
 
   app.on('window-all-closed', () => {
     killEngine();
